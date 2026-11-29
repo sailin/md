@@ -1,0 +1,210 @@
+/* =============================================================================
+ * shiki.css — code-block coloring for Shiki 3.x dual-theme output, plus line
+ * numbers and highlighted-line styling.
+ *
+ * How Shiki 3.x dual-theme works here (see LIBRARY_NOTES §3): markdown.ts wires
+ * fromHighlighter with { themes: { light, dark }, defaultColor: "light",
+ * cssVariablePrefix: "--shiki-" }. Each <pre class="shiki"> and every <span>
+ * therefore carries an INLINE light color AND a --shiki-dark custom property for
+ * the dark side.
+ *
+ * THE PAPER IS ALWAYS PRINT-ACCURATE (UX-3). `.shiki` reaches only RENDERED
+ * document code — the page sheets — and those sheets are white in every screen
+ * theme because the exported PDF is pinned dark-on-white. So this file never
+ * opts into the dark side: the inline light colors stand as authored, on screen
+ * and on paper alike, and the preview is WYSIWYG with the export.
+ *
+ * This file used to swap in --shiki-dark via BOTH `prefers-color-scheme: dark`
+ * AND `[data-app-theme="dark"]`, which produced two real defects:
+ *   (a) a dark-OS user who explicitly picked the LIGHT app theme still got dark
+ *       code on the white sheet — the OS-only media query is a pure bug channel,
+ *       since the app always stamps data-app-theme on <html>; and
+ *   (b) in the dark app theme the white paper carried dark code that could not
+ *       match the always-light PDF — and the raster Download-PDF path
+ *       (html2canvas over the live DOM, screen media) could bake that dark code
+ *       straight into the exported file.
+ * Both are gone by construction now, not merely overridden late.
+ *
+ * The source EDITOR's backdrop is a different surface: it is app chrome, not
+ * paper, so a dark editor in the dark theme is correct. It carries its own
+ * --shiki-dark swap, scoped to #editor-highlight in editor.css, and does not use
+ * the .shiki class at all.
+ *
+ * The @media print force-light rules below stay as belt-and-braces.
+ *
+ * Imported by main.ts. Class names match dom.ts (.shiki, .line,
+ * .line.highlighted, .with-line-numbers).
+ * ========================================================================== */
+
+/* -----------------------------------------------------------------------------
+ * Base <pre class="shiki">. Shiki sets the foreground/background inline from
+ * the light theme; we only own layout (padding, radius, scroll, mono metrics).
+ * -------------------------------------------------------------------------- */
+.shiki {
+  font-family: var(--doc-mono, "JetBrains Mono", "SF Mono", "Consolas", monospace);
+  font-size: 0.85em;
+  line-height: 1.55;
+  margin: 0 0 var(--doc-space, 0.85em);
+  padding: 0.85em 1em;
+  border: 1px solid var(--doc-border, #d7dbe0);
+  border-radius: 8px;
+  tab-size: 2;
+  -moz-tab-size: 2;
+}
+
+.shiki code {
+  display: block;
+  font: inherit;
+  background: none;
+  border: 0;
+  padding: 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+
+/* Each tokenized line is its own block — required for line numbers and the
+ * highlighted-line background to span the full width. */
+.shiki .line {
+  display: inline-block;
+  width: 100%;
+  min-height: 1.55em;
+}
+
+/* -----------------------------------------------------------------------------
+ * SCREEN — no dark swap, deliberately. Every app theme keeps Shiki's inline
+ * light colors on the page sheets, because the sheets are white in every theme
+ * and the PDF is always dark-on-white. See the file header for the two defects
+ * the removed dark-swap rules caused. Nothing to declare: the inline style
+ * Shiki already wrote is the correct value.
+ * -------------------------------------------------------------------------- */
+
+/* -----------------------------------------------------------------------------
+ * PRINT — force the LIGHT side, always. The exported PDF must be dark-on-white
+ * regardless of the screen theme, so we re-assert the inline light values
+ * (--shiki-light / --shiki-light-bg, populated because defaultColor:"light")
+ * and a white background with !important, defeating any dark-screen swap above.
+ * -------------------------------------------------------------------------- */
+@media print {
+  .shiki,
+  .shiki span {
+    color: var(--shiki-light, inherit) !important;
+    background-color: transparent !important;
+  }
+
+  .shiki {
+    background-color: var(--shiki-light-bg, #ffffff) !important;
+    border-color: #d7dbe0 !important;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+}
+
+/* -----------------------------------------------------------------------------
+ * Highlighted lines (transformerNotationHighlight / transformerMetaHighlight).
+ * A full-bleed tinted band behind the line. One tint is enough: the band only
+ * ever sits on a white page sheet, on screen and on paper alike.
+ * -------------------------------------------------------------------------- */
+.shiki .line.highlighted {
+  background-color: rgba(37, 99, 235, 0.1);
+  /* Bleed to the pre's padding edges. */
+  margin: 0 -1em;
+  padding: 0 1em;
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+}
+
+/* No dark variant of the band either: the sheet it sits on is white in every
+ * screen theme, so the light tint is the one that reads correctly everywhere. */
+
+@media print {
+  .shiki .line.highlighted {
+    background-color: rgba(37, 99, 235, 0.12) !important;
+  }
+}
+
+/* Diff transformer (transformerNotationDiff): added/removed line bands. */
+.shiki .line.diff.add {
+  background-color: rgba(16, 185, 129, 0.12);
+  margin: 0 -1em;
+  padding: 0 1em;
+}
+
+.shiki .line.diff.remove {
+  background-color: rgba(239, 68, 68, 0.12);
+  margin: 0 -1em;
+  padding: 0 1em;
+}
+
+.shiki .line.diff.add::before {
+  content: "+";
+  position: absolute;
+  margin-left: -0.85em;
+  color: #059669;
+}
+
+.shiki .line.diff.remove::before {
+  content: "-";
+  position: absolute;
+  margin-left: -0.85em;
+  color: #dc2626;
+}
+
+.shiki .line.diff {
+  position: relative;
+}
+
+/* Dim non-focused lines when a focus transformer is active. */
+.shiki.has-focused .line:not(.focused) {
+  filter: blur(0.05em);
+  opacity: 0.6;
+  transition: filter 120ms ease, opacity 120ms ease;
+}
+
+.shiki.has-focused:hover .line:not(.focused) {
+  filter: none;
+  opacity: 1;
+}
+
+/* -----------------------------------------------------------------------------
+ * Line numbers (.with-line-numbers — added by the lineNumbers() transformer
+ * when settings.showLineNumbers). A CSS counter renders the number in a fixed
+ * left gutter via .line::before. The counter is also referenced by the dynamic
+ * line-number CSS in cssBuilder, but the gutter geometry lives here statically.
+ * -------------------------------------------------------------------------- */
+.shiki.with-line-numbers {
+  counter-reset: shiki-line;
+  padding-left: 3.2em;
+}
+
+.shiki.with-line-numbers .line {
+  position: relative;
+}
+
+.shiki.with-line-numbers .line::before {
+  counter-increment: shiki-line;
+  content: counter(shiki-line);
+  position: absolute;
+  left: -2.6em;
+  width: 2em;
+  text-align: right;
+  color: var(--doc-fg-muted, #8a9099);
+  opacity: 0.6;
+  font-variant-numeric: tabular-nums;
+  -webkit-user-select: none;
+  user-select: none;
+  pointer-events: none;
+}
+
+/* Don't number a trailing empty final line Shiki sometimes emits. */
+.shiki.with-line-numbers .line:last-child:empty::before {
+  content: none;
+  counter-increment: none;
+}
+
+@media print {
+  .shiki.with-line-numbers .line::before {
+    color: #9ca3af !important;
+    opacity: 1;
+  }
+}

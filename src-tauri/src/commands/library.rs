@@ -1,0 +1,649 @@
+//! Library IPC (companion push S4, native half). The panel lists entries by
+//! opaque id, opens through `library_open(id)`, and pins folders only through the
+//! native folder picker. Display paths go to the webview; paths never come back.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+
+use serde::Serialize;
+use tauri::{AppHandle, Manager, State};
+
+use crate::commands::open::OpenBatch;
+use crate::file_policy::read_batch;
+use crate::library::{self, Ids, Store};
+use crate::registry::{capture_revision, Token};
+use crate::DesktopState;
+
+/// Loaded on first use, so reading a file never touches the library store.
+pub(crate) struct Library {
+    file: Option<PathBuf>,
+    /// False when the store could not be read safely this session.
+    writable: bool,
+    store: Store,
+    ids: Ids,
+}
+
+impl Library {
+    fn load(file: Option<PathBuf>) -> Self {
+        let (mut store, writable) = file.as_deref().map(library::load).unwrap_or_default();
+        store.unrestored = store.session.clone();
+        Self {
+            file,
+            writable,
+            store,
+            ids: Ids::default(),
+        }
+    }
+    fn persist(&self) -> bool {
+        match &self.file {
+            // A failed write keeps the in-memory library; the next change retries.
+            Some(file) if self.writable => library::save(file, &self.store).is_ok(),
+            _ => false,
+        }
+    }
+
+    /// Apply a change the user asked for. `Err` when it holds only for this run: a read-only
+    /// session (the store was unreadable) or a failed write. The change itself stays in memory.
+    fn change(
+        &mut self,
+        at: u64,
+        act: impl FnOnce(&mut Store, u64) -> bool,
+    ) -> Result<bool, String> {
+        let changed = act(&mut self.store, at);
+        if changed && !self.persist() {
+            return Err(NOT_SAVED.into());
+        }
+        Ok(changed)
+    }
+
+    /// Record opened files as recent (and, from the library, as seen) unless a Clear came after
+    /// the open started: Clear must not be undone by a read that was already in flight.
+    fn record_opens(&mut self, started: u64, paths: &[PathBuf], at: u64, seen: bool) -> bool {
+        if clears() != started {
+            return false;
+        }
+        for path in paths {
+            self.store.opened(path, at);
+            if seen {
+                self.store.mark_seen(path, at);
+            }
+        }
+        let _ = self.persist();
+        true
+    }
+
+    /// Forget everything. Clearing is an explicit request: it writes even after an unreadable load.
+    fn clear(&mut self) -> Result<(), String> {
+        CLEARS.fetch_add(1, Ordering::AcqRel);
+        self.store.clear();
+        self.ids.clear();
+        self.writable = true;
+        if let Some(file) = &self.file {
+            library::remove_leftovers(file);
+        }
+        if self.persist() {
+            Ok(())
+        } else {
+            Err(
+                "The library file could not be cleared. Check access to the app's data folder."
+                    .into(),
+            )
+        }
+    }
+}
+
+const NOT_SAVED: &str =
+    "The library file could not be saved, so this change lasts only until MDviewer closes.";
+
+/// Bumped by every Clear. An open remembers the value it started under (see `record_opens`).
+static CLEARS: AtomicU64 = AtomicU64::new(0);
+fn clears() -> u64 {
+    CLEARS.load(Ordering::Acquire)
+}
+
+pub(crate) fn with_library<T>(app: &AppHandle, act: impl FnOnce(&mut Library) -> T) -> T {
+    let state = app.state::<DesktopState>();
+    let mut slot = state
+        .library
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let library = slot.get_or_insert_with(|| {
+        Library::load(
+            app.path()
+                .app_local_data_dir()
+                .ok()
+                .map(|dir| dir.join("library.json")),
+        )
+    });
+    act(library)
+}
+
+/// Record successful opens and saves as recent files. Runs off the open path:
+/// the first paint never waits for the library to load or write.
+pub(crate) fn remember(app: &AppHandle, paths: impl IntoIterator<Item = PathBuf>) {
+    let paths: Vec<PathBuf> = paths.into_iter().collect();
+    if paths.is_empty() {
+        return;
+    }
+    let app = app.clone();
+    let at = library::now_ms();
+    let started = clears();
+    tauri::async_runtime::spawn_blocking(move || {
+        with_library(&app, |library| {
+            library.record_opens(started, &paths, at, false)
+        });
+    });
+}
+
+#[derive(Serialize)]
+pub(crate) struct Entry {
+    id: String,
+    name: String,
+    dir: String,
+    path: String,
+    at: u64,
+}
+
+fn entry(ids: &mut Ids, path: &Path, at: u64) -> Entry {
+    Entry {
+        id: ids.id(path),
+        name: path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        dir: path
+            .parent()
+            .map(|d| d.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        path: path.to_string_lossy().into_owned(),
+        at,
+    }
+}
+
+#[derive(Serialize)]
+pub(crate) struct LibraryView {
+    recent: Vec<Entry>,
+    pinned: Vec<Entry>,
+    projects: Vec<Entry>,
+}
+
+#[tauri::command]
+pub(crate) fn library_list(app: AppHandle) -> LibraryView {
+    with_library(&app, |library| {
+        let Library { store, ids, .. } = library;
+        let list = |ids: &mut Ids, items: &[library::Stamped]| {
+            items.iter().map(|e| entry(ids, &e.path, e.at)).collect()
+        };
+        LibraryView {
+            recent: list(ids, &store.recent),
+            pinned: list(ids, &store.pinned_files),
+            projects: list(ids, &store.projects),
+        }
+    })
+}
+
+#[derive(Serialize)]
+pub(crate) struct ProjectFile {
+    id: String,
+    name: String,
+    relative: String,
+    path: String,
+    modified: u64,
+    agent: bool,
+    /// Changed since this file was last opened from the library or marked seen.
+    unseen: bool,
+}
+
+#[derive(Serialize)]
+pub(crate) struct ProjectScan {
+    files: Vec<ProjectFile>,
+    truncated: bool,
+}
+
+#[tauri::command]
+pub(crate) async fn library_scan(app: AppHandle, id: String) -> Result<ProjectScan, String> {
+    let root = with_library(&app, |library| {
+        let path = library.ids.path(&id)?.to_path_buf();
+        library
+            .store
+            .projects
+            .iter()
+            .any(|p| {
+                p.path.to_string_lossy().to_lowercase() == path.to_string_lossy().to_lowercase()
+            })
+            .then_some(path)
+    })
+    .ok_or("This project is no longer in the library.")?;
+    let scan = tauri::async_runtime::spawn_blocking(move || library::scan(&root))
+        .await
+        .map_err(|_| "The project folder could not be listed.".to_string())?;
+    Ok(with_library(&app, |library| {
+        // One case-folded map per scan, not a linear search per file under the lock.
+        let seen = library.store.seen_map();
+        ProjectScan {
+            truncated: scan.truncated,
+            files: scan
+                .files
+                .into_iter()
+                .map(|file| ProjectFile {
+                    unseen: seen
+                        .get(&library::seen_key(&file.path))
+                        .is_none_or(|seen| file.modified > *seen),
+                    id: library.ids.id(&file.path),
+                    name: file
+                        .path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                    path: file.path.to_string_lossy().into_owned(),
+                    relative: file.relative,
+                    modified: file.modified,
+                    agent: file.agent,
+                })
+                .collect(),
+        }
+    }))
+}
+
+/// Open a library entry (recent, pinned or scanned) like a picked file.
+#[tauri::command]
+pub(crate) async fn library_open(
+    app: AppHandle,
+    state: State<'_, DesktopState>,
+    id: String,
+) -> Result<OpenBatch, String> {
+    let started = clears();
+    let path = with_library(&app, |library| library.ids.path(&id).map(Path::to_path_buf))
+        .ok_or("This library entry is no longer available.")?;
+    let read = path.clone();
+    let batch = tauri::async_runtime::spawn_blocking(move || read_batch([read], capture_revision))
+        .await
+        .map_err(|_| "The file could not be read. Try opening it again.".to_string())?;
+    let opened = !batch.documents.is_empty();
+    let batch = OpenBatch::from_read_batch(
+        batch,
+        &mut state
+            .registry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()),
+    )
+    .follow(&state);
+    if opened {
+        let at = library::now_ms();
+        with_library(&app, |library| {
+            library.record_opens(started, std::slice::from_ref(&path), at, true)
+        });
+    }
+    Ok(batch)
+}
+
+#[derive(Serialize)]
+pub(crate) struct TemplateText {
+    name: String,
+    text: String,
+}
+
+/// The id's path and the pinned projects, read without touching the store.
+fn template_target(library: &Library, id: &str) -> Option<(PathBuf, Vec<library::Stamped>)> {
+    Some((
+        library.ids.path(id)?.to_path_buf(),
+        library.store.projects.clone(),
+    ))
+}
+
+/// Read a pinned project's template to fill a new note (A4). Read-only: the id (as `library_scan`
+/// hands out) must name a Markdown file directly inside a pinned project's `templates/` folder;
+/// nothing is bound, watched, recorded as recent or seen, or written to `library.json`.
+#[tauri::command]
+pub(crate) async fn library_read_template(
+    app: AppHandle,
+    id: String,
+) -> Result<TemplateText, String> {
+    let (path, projects) = with_library(&app, |library| template_target(library, &id))
+        .ok_or("This template is no longer available.")?;
+    tauri::async_runtime::spawn_blocking(move || library::read_template(&projects, &path))
+        .await
+        .map_err(|_| "The template could not be read.".to_string())?
+        .map(|(name, text)| TemplateText { name, text })
+}
+
+fn mutate(app: &AppHandle, act: impl FnOnce(&mut Store, u64) -> bool) -> Result<bool, String> {
+    let at = library::now_ms();
+    with_library(app, |library| library.change(at, act))
+}
+
+/// Pin an open document by its capability token, or a listed entry by id.
+#[tauri::command]
+pub(crate) fn library_pin(
+    app: AppHandle,
+    state: State<'_, DesktopState>,
+    token: Option<String>,
+    id: Option<String>,
+) -> Result<bool, String> {
+    let path = match (token.as_deref().and_then(Token::parse), id) {
+        (Some(token), _) => state
+            .registry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&token)
+            .map(|binding| binding.path.clone()),
+        (None, Some(id)) => with_library(&app, |l| l.ids.path(&id).map(Path::to_path_buf)),
+        (None, None) => None,
+    };
+    match path {
+        Some(path) => mutate(&app, |store, at| store.pin_file(&path, at)),
+        None => Ok(false),
+    }
+}
+
+#[tauri::command]
+pub(crate) fn library_unpin(app: AppHandle, id: String) -> Result<(), String> {
+    match with_library(&app, |l| l.ids.path(&id).map(Path::to_path_buf)) {
+        Some(path) => mutate(&app, |store, _| {
+            store.unpin(&path);
+            true
+        })
+        .map(|_| ()),
+        None => Ok(()),
+    }
+}
+
+#[tauri::command]
+pub(crate) fn library_forget(app: AppHandle, id: String) -> Result<(), String> {
+    match with_library(&app, |l| l.ids.path(&id).map(Path::to_path_buf)) {
+        Some(path) => mutate(&app, |store, _| {
+            store.forget(&path);
+            true
+        })
+        .map(|_| ()),
+        None => Ok(()),
+    }
+}
+
+#[tauri::command]
+pub(crate) fn library_mark_seen(app: AppHandle, id: String) {
+    if let Some(path) = with_library(&app, |l| l.ids.path(&id).map(Path::to_path_buf)) {
+        // Bookkeeping, not a claim to the user: a failed write only means "unseen" returns.
+        let _ = mutate(&app, |store, at| {
+            store.mark_seen(&path, at);
+            true
+        });
+    }
+}
+
+/// Why a picked folder cannot be pinned, apart from the pin cap.
+fn folder_refusal(folder: &Path) -> Option<&'static str> {
+    (!crate::file_policy::is_local_file_path(folder))
+        .then_some("Network folders cannot be pinned. Choose a folder on a local drive.")
+}
+
+/// Mark every listed entry seen and persist once (`library_mark_seen` writes per call).
+/// Unknown ids are skipped; at most `MAX_SEEN` are read.
+#[tauri::command]
+pub(crate) fn library_mark_seen_many(app: AppHandle, ids: Vec<String>) {
+    let paths: Vec<PathBuf> = with_library(&app, |l| {
+        ids.iter()
+            .take(library::MAX_SEEN)
+            .filter_map(|id| l.ids.path(id).map(Path::to_path_buf))
+            .collect()
+    });
+    if !paths.is_empty() {
+        // A failed write is ignored, as for `library_mark_seen`: seen marks are a convenience.
+        let _ = mutate(&app, |store, at| {
+            store.mark_seen_many(&paths, at);
+            true
+        });
+    }
+}
+
+/// Pin a project folder chosen in the native folder picker.
+#[tauri::command]
+pub(crate) async fn library_add_project(
+    app: AppHandle,
+    state: State<'_, DesktopState>,
+) -> Result<Option<String>, String> {
+    if state
+        .picker_open
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return Err("A file picker is already open.".into());
+    }
+    let dialog_app = app.clone();
+    let chosen = tauri::async_runtime::spawn_blocking(move || {
+        let mut picker = rfd::FileDialog::new().set_title("Pin a project folder");
+        if let Some(window) = dialog_app.get_webview_window("main") {
+            picker = picker.set_parent(&window);
+        }
+        picker.pick_folder()
+    })
+    .await;
+    state.picker_open.store(false, Ordering::Release);
+    let Some(folder) = chosen.map_err(|_| "The folder picker could not complete.".to_string())?
+    else {
+        return Ok(None);
+    };
+    if let Some(refusal) = folder_refusal(&folder) {
+        return Err(refusal.into());
+    }
+    if !mutate(&app, |store, at| store.pin_project(&folder, at))? {
+        return Err("Unpin a project first: at most 64 can be pinned.".into());
+    }
+    Ok(Some(with_library(&app, |l| l.ids.id(&folder))))
+}
+
+/// "Clear library": forget every recent file, pin, project and seen stamp.
+#[tauri::command]
+pub(crate) fn library_clear(app: AppHandle) -> Result<(), String> {
+    with_library(&app, Library::clear)
+}
+
+pub(crate) type LibrarySlot = Mutex<Option<Library>>;
+
+/// Remember which bound files are open (paths only), so the next launch can
+/// reopen them. The webview sends tokens; paths come from the registry.
+#[tauri::command]
+pub(crate) async fn session_record(
+    app: AppHandle,
+    state: State<'_, DesktopState>,
+    tokens: Vec<String>,
+) -> Result<(), String> {
+    let paths: Vec<PathBuf> = {
+        let registry = state
+            .registry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        tokens
+            .iter()
+            .filter_map(|token| Token::parse(token))
+            .filter_map(|token| registry.get(&token).map(|binding| binding.path.clone()))
+            .collect()
+    };
+    let at = library::now_ms();
+    // Awaited, so a record sent while the window closes is on disk before exit.
+    tauri::async_runtime::spawn_blocking(move || {
+        with_library(&app, |library| {
+            // With reopen off, no session is kept at all.
+            if library.store.restore_off {
+                return;
+            }
+            library.store.record_session(&paths, at);
+            let _ = library.persist();
+        });
+    })
+    .await
+    .map_err(|_| "The session could not be recorded.".to_string())
+}
+
+/// True when the file was deleted from a folder that is still there (not an unplugged drive).
+fn is_gone(path: &Path) -> bool {
+    matches!(std::fs::metadata(path), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+        && path.parent().is_some_and(Path::is_dir)
+}
+
+/// Reopen the last session's files that are not already open (setting on by default).
+#[tauri::command]
+pub(crate) async fn session_restore(
+    app: AppHandle,
+    state: State<'_, DesktopState>,
+) -> Result<OpenBatch, String> {
+    let (open, free) = {
+        let registry = state
+            .registry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let open = registry.paths();
+        // Never restore more files than can stay bound to their capability.
+        (
+            open,
+            crate::file_policy::MAX_BATCH_FILES.saturating_sub(registry.len()),
+        )
+    };
+    let restore = {
+        let app = app.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            with_library(&app, |library| {
+                let mut restore = library.store.session_to_restore(&open);
+                restore.truncate(free);
+                restore
+            })
+        })
+        .await
+        .map_err(|_| "The last session could not be read.".to_string())?
+    };
+    let attempted = restore.clone();
+    let batch = tauri::async_runtime::spawn_blocking(move || read_batch(restore, capture_revision))
+        .await
+        .map_err(|_| "The last session could not be reopened.".to_string())?;
+    let reopened: Vec<PathBuf> = batch.documents.iter().map(|doc| doc.path.clone()).collect();
+    with_library(&app, |library| {
+        library.store.settle_restore(&attempted, &reopened, is_gone)
+    });
+    Ok(OpenBatch::from_read_batch(
+        batch,
+        &mut state
+            .registry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()),
+    )
+    .follow(&state))
+}
+
+#[derive(Serialize)]
+pub(crate) struct SessionSetting {
+    restore: bool,
+    /// False when the preference could not be written (it then lasts this run only).
+    persisted: bool,
+}
+
+/// Read or change "Reopen last session on launch".
+#[tauri::command]
+pub(crate) fn session_setting(app: AppHandle, restore: Option<bool>) -> SessionSetting {
+    with_library(&app, |library| {
+        let mut persisted = true;
+        if let Some(restore) = restore {
+            library.store.restore_off = !restore;
+            if !restore {
+                library.store.session.clear();
+                library.store.unrestored.clear();
+            }
+            persisted = library.persist();
+        }
+        SessionSetting {
+            restore: !library.store.restore_off,
+            persisted,
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reading_a_template_leaves_the_library_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        fs_write(&project.join("templates").join("t.md"), "# T\n");
+        let file = dir.path().join("library.json");
+        let mut store = Store::default();
+        store.pin_project(&project, 1);
+        library::save(&file, &store).unwrap();
+        let before = std::fs::read(&file).unwrap();
+        let mut library = Library::load(Some(file.clone()));
+        let id = library.ids.id(&project.join("templates").join("t.md"));
+        let (path, projects) = template_target(&library, &id).unwrap();
+        let (name, text) = library::read_template(&projects, &path).unwrap();
+        assert_eq!((name.as_str(), text.as_str()), ("t.md", "# T\n"));
+        assert_eq!(
+            std::fs::read(&file).unwrap(),
+            before,
+            "library.json is byte-identical"
+        );
+        assert!(library.store.recent.is_empty() && library.store.seen.is_empty());
+        assert_eq!(template_target(&library, "l999"), None);
+    }
+
+    #[test]
+    fn a_change_that_cannot_be_written_is_reported_not_claimed() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("library.json");
+        let pin = |store: &mut Store, at| store.pin_file(&dir.path().join("a.md"), at);
+        // Read-only session: the store existed but could not be read.
+        let mut library = Library::load(Some(file.clone()));
+        library.writable = false;
+        assert_eq!(library.change(1, pin), Err(NOT_SAVED.to_string()));
+        assert_eq!(
+            library.store.pinned_files.len(),
+            1,
+            "it still holds for this run"
+        );
+        assert!(!file.exists(), "nothing was written");
+        // A change that did nothing (the cap) is not a write failure.
+        library.store.pinned_files.clear();
+        assert_eq!(library.change(2, |_, _| false), Ok(false));
+        // A writable session reports success only once the file is on disk.
+        let mut library = Library::load(Some(file.clone()));
+        assert_eq!(library.change(3, pin), Ok(true));
+        assert!(file.exists());
+    }
+
+    #[test]
+    fn clear_wins_over_an_open_that_started_before_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("library.json");
+        let notes = dir.path().join("notes.md");
+        let mut library = Library::load(Some(file));
+        // One test, so no parallel test moves the shared Clear counter in between.
+        let started = clears();
+        assert!(library.record_opens(started, std::slice::from_ref(&notes), 1, true));
+        assert_eq!(library.store.recent.len(), 1);
+        let in_flight = clears();
+        library.clear().unwrap();
+        assert!(
+            !library.record_opens(in_flight, std::slice::from_ref(&notes), 2, true),
+            "an open read before Clear is not written back after it"
+        );
+        assert!(library.store.recent.is_empty() && library.store.seen.is_empty());
+        assert!(library.record_opens(clears(), std::slice::from_ref(&notes), 3, false));
+        assert_eq!(
+            library.store.recent.len(),
+            1,
+            "opens after Clear are remembered"
+        );
+    }
+
+    #[test]
+    fn a_network_folder_is_refused_in_its_own_words() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(folder_refusal(dir.path()), None);
+        let unc = Path::new(r"\\server\share\project");
+        assert!(folder_refusal(unc).is_some_and(|text| text.contains("Network folders")));
+    }
+
+    fn fs_write(path: &Path, text: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+}

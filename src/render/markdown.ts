@@ -1,0 +1,290 @@
+/**
+ * The MarkdownIt factory — assembles the full plugin stack and Shiki/KaTeX wiring.
+ *
+ * Plugin order is load-bearing: `attrs` and `anchor` run BEFORE `toc-done-right`, and all
+ * three share one `SLUGIFY` so the auto-TOC links resolve to the exact heading ids `anchor`
+ * emitted. Shiki is wired via `fromHighlighter` so `md.render()` stays synchronous (the
+ * highlighter was awaited once, upstream). KaTeX is applied via `registerKatex` (math.ts).
+ *
+ * `renderMarkdown` runs the render and then does a best-effort scan of the produced HTML
+ * for KaTeX error markers and unknown code-fence languages, surfacing them as warnings the
+ * UI can aggregate into a banner without aborting the export.
+ */
+
+import MarkdownItCtor, { type MarkdownIt, type Token } from "markdown-it";
+import footnote from "markdown-it-footnote";
+import anchor from "markdown-it-anchor";
+import tocDoneRight from "markdown-it-toc-done-right";
+import container from "markdown-it-container";
+import attrs from "markdown-it-attrs";
+import taskLists from "markdown-it-task-lists";
+import { actionableGlyphs } from "./actionableGlyphs";
+import { fromHighlighter } from "@shikijs/markdown-it/core";
+import {
+  transformerNotationHighlight,
+  transformerNotationDiff,
+  transformerMetaHighlight,
+} from "@shikijs/transformers";
+import type { ShikiTransformer, BundledLanguage } from "shiki";
+import type { HighlighterCore } from "shiki/core";
+import type { Settings } from "../app/settings";
+import { CLASSES } from "../app/dom";
+import { CODE_THEME_PAIRS, isSupportedLanguage } from "./highlight";
+import { registerKatex, tagKatexErrors } from "./math";
+import { sanitizeRenderedHtml } from "./sanitize";
+
+export interface RenderWarning {
+  /**
+   * `content` covers document-level notices that are not a rendering failure — currently
+   * only "the document is empty". It exists so such notices never have to masquerade as a
+   * security/lang warning in the banner's aggregate summary.
+   */
+  kind: "math" | "diagram" | "lang" | "security" | "content";
+  message: string;
+}
+
+/**
+ * Slugify shared across anchor, toc-done-right, and our synthesized TOC fallback so every
+ * heading id and every link target are produced by the identical function — the only way to
+ * guarantee they match. The id is the heading text trimmed, lowercased, NFC-normalised,
+ * whitespace-collapsed to hyphens and stripped to Unicode letters, marks, numbers, `_` and `-`
+ * (emoji, punctuation and invisible bidi controls drop out). It is the DECODED id: fragments
+ * in hrefs are percent-encoded by the browser and decoded again by `decodeURIComponent`, so
+ * the id itself never contains `%`. ASCII headings slug exactly as before.
+ */
+export const SLUGIFY: (s: string) => string = (s: string): string => {
+  const base = String(s)
+    .trim()
+    .toLowerCase()
+    .normalize("NFC")
+    .replace(/\s+/g, "-")
+    // Emoji presentation selectors and the keycap mark are marks (\p{M}) but belong to the emoji.
+    .replace(/[︎️⃣]/gu, "")
+    .replace(/[^\p{L}\p{M}\p{N}_-]/gu, "");
+  // A CSS id selector (used by Paged.js `target-counter` for the TOC and by our own
+  // resolvers) must not start with a digit or hyphen. Numbered headings like
+  // "## 1. Introduction" would otherwise produce "#1-introduction", an invalid selector
+  // that throws mid-pagination. Prefix those — and empty slugs — to stay query-safe.
+  return base && /^[\p{L}_]/u.test(base) ? base : `sec-${base}`;
+};
+
+/** Container-callout flavours; each becomes a `:::name` fenced block. */
+const CALLOUTS = ["note", "tip", "warning", "danger"] as const;
+
+/**
+ * The plugin shape `md.use()` accepts. markdown-it 15 ships its own typings and, unlike the
+ * old `@types/markdown-it`, no longer exports `PluginSimple`/`PluginWithParams`, so we name
+ * that shape here for the one call site that has to cast into it.
+ */
+type MarkdownItPlugin<Params extends unknown[] = unknown[]> = (
+  md: MarkdownIt,
+  ...params: Params
+) => void;
+
+/** Line-numbers transformer: marks the `<pre>` so the CSS counter (shiki.css) activates. */
+function lineNumbers(): ShikiTransformer {
+  return {
+    name: "line-numbers",
+    pre(node) {
+      this.addClassToHast(node, CLASSES.withLineNumbers);
+    },
+  };
+}
+
+/** Keep aliases such as cs/js intact while matching preparation's label rules. */
+function normalizeFenceLabel(language: string): string {
+  return language.toLowerCase().replace(/^language-/, "");
+}
+
+function fenceLanguage(md: MarkdownIt, info: string): string {
+  const decoded = md.utils.unescapeAll(info).trim().split(/\s+/, 1)[0] ?? "";
+  return normalizeFenceLabel(decoded);
+}
+
+/**
+ * Build a fully-configured MarkdownIt for the given highlighter + settings. The Shiki theme
+ * pair and the line-numbers transformer are settings-dependent. Passing null keeps
+ * fences escaped/plain; installMarkdownHighlighter can enable code on the same parser.
+ */
+export function createMarkdown(hl: HighlighterCore | null, settings: Settings): MarkdownIt {
+  const md = new MarkdownItCtor({
+    html: true, // required: KaTeX / Mermaid produce raw HTML
+    linkify: true,
+    typographer: true,
+    langPrefix: "language-",
+  });
+
+  md.use(attrs, { leftDelimiter: "{", rightDelimiter: "}" })
+    .use(anchor, {
+      slugify: SLUGIFY,
+      permalink: anchor.permalink.headerLink({ safariReaderFix: true }),
+      level: [1, 2, 3, 4],
+    })
+    .use(tocDoneRight, {
+      slugify: SLUGIFY,
+      level: [1, 2, 3],
+      listType: "ul",
+      containerClass: CLASSES.toc,
+    })
+    .use(footnote)
+    .use(taskLists, { enabled: true, label: true })
+    .use(actionableGlyphs);
+
+  for (const name of CALLOUTS) {
+    // @types/markdown-it-container bundles its own (older) markdown-it types, so the
+    // plugin's `md` parameter is nominally a different MarkdownIt — cast to our plugin type.
+    md.use(container as unknown as MarkdownItPlugin, name, {
+      render(tokens: Token[], idx: number): string {
+        const t = tokens[idx];
+        if (t && t.nesting === 1) {
+          const info = t.info.trim().slice(name.length).trim();
+          const title = info || name[0]!.toUpperCase() + name.slice(1);
+          return `<div class="${CLASSES.callout} ${CLASSES.callout}-${name}"><p class="${CLASSES.calloutTitle}">${md.utils.escapeHtml(
+            title,
+          )}</p>\n`;
+        }
+        return "</div>\n";
+      },
+    });
+  }
+
+  registerKatex(md);
+
+  if (hl) installMarkdownHighlighter(md, hl, settings);
+
+  // Mermaid is diagram source, never a syntax-grammar request. The standard
+  // fence rule consults md.options.highlight when Shiki is installed later.
+  const codeFence = md.renderer.rules.fence;
+  if (!codeFence) throw new Error("Markdown fence renderer is unavailable");
+  md.renderer.rules.fence = (tokens, idx, options, env, self): string => {
+    const token = tokens[idx];
+    const language = fenceLanguage(md, token?.info ?? "");
+    if (language === "mermaid") {
+      return `<pre><code class="language-mermaid">${md.utils.escapeHtml(token?.content ?? "")}</code></pre>\n`;
+    }
+    return codeFence(tokens, idx, options, env, self);
+  };
+
+  return md;
+}
+
+/** Attach synchronous code highlighting to an existing parser without reparsing. */
+export function installMarkdownHighlighter(
+  md: MarkdownIt,
+  hl: HighlighterCore,
+  settings: Settings,
+  /** A data document's readable view: code stays literal, so no `[!code …]` or meta directives. */
+  literal = false,
+): void {
+  const pair = CODE_THEME_PAIRS[settings.codeTheme];
+  const transformers: ShikiTransformer[] = literal ? [] : [
+    transformerNotationHighlight(),
+    transformerNotationDiff(),
+    transformerMetaHighlight(),
+  ];
+  if (settings.showLineNumbers) transformers.push(lineNumbers());
+
+  md.use(
+    // HighlighterCore is HighlighterGeneric<never,never>; fromHighlighter wants <any,any>.
+    // The instance is compatible at runtime — cast to the expected parameter type.
+    fromHighlighter(hl as Parameters<typeof fromHighlighter>[0], {
+      themes: { light: pair.light, dark: pair.dark },
+      defaultColor: "light", // inline light color → vector PDF is correct with zero extra CSS
+      cssVariablePrefix: "--shiki-",
+      transformers,
+      // Unknown languages fall back to plain text instead of throwing. "text" is a
+      // Shiki special language (always available); the option type only lists real
+      // grammars, so cast.
+      fallbackLanguage: "text" as unknown as BundledLanguage,
+    }),
+  );
+
+  const highlight = md.options.highlight;
+  if (!highlight) throw new Error("Markdown highlighter is unavailable");
+  // markdown-it already decoded and separated this label from its metadata.
+  // Normalize case/prefix here, without decoding twice or changing alias classes.
+  md.options.highlight = (code, language, attrs) =>
+    highlight(code, normalizeFenceLabel(language), attrs);
+}
+
+/** Actual parser-recognized fences, including nested quotes/lists/footnotes. */
+export function parsedFenceLanguages(md: MarkdownIt, tokens: Token[]): string[] {
+  const languages = new Set<string>();
+  const visit = (items: Token[]): void => {
+    for (const token of items) {
+      if (token.type === "fence") {
+        // Match markdown-it's fence renderer: decode escapes and character
+        // references before separating the language from its metadata.
+        const language = fenceLanguage(md, token.info);
+        if (language) languages.add(language);
+      }
+      if (token.children) visit(token.children);
+    }
+  };
+  visit(tokens);
+  return [...languages];
+}
+
+/**
+ * Render markdown to HTML and collect best-effort warnings.
+ *
+ * markdown-it + the plugins render synchronously and swallow recoverable errors (KaTeX with
+ * `throwOnError:false`, Shiki with a text fallback), so we recover warnings by scanning: the
+ * parsed fences for language ids we do not bundle, and the rendered HTML for KaTeX's
+ * error markers. Each distinct issue is reported once.
+ */
+export function renderMarkdown(
+  md: MarkdownIt,
+  src: string,
+): { html: string; warnings: RenderWarning[] } {
+  const env = {};
+  return renderMarkdownTokens(md, md.parse(src, env), env);
+}
+
+/** Render the exact tokens and environment from this parser's earlier parse. */
+export function renderMarkdownTokens(
+  md: MarkdownIt,
+  tokens: Token[],
+  env: Parameters<MarkdownIt["parse"]>[1],
+): { html: string; warnings: RenderWarning[] } {
+  const rawHtml = md.renderer.render(tokens, md.options, env);
+  const sanitized = sanitizeRenderedHtml(rawHtml);
+  // Normalise KaTeX's two failure shapes into one detectable marker (class + title) before
+  // anything reads the output. Purely additive markup: no layout step is affected.
+  const math = tagKatexErrors(sanitized.html);
+  const warnings: RenderWarning[] = [];
+
+  if (sanitized.removedCount > 0) {
+    warnings.push({
+      kind: "security",
+      message: `Blocked ${sanitized.removedCount} unsafe HTML ${
+        sanitized.removedCount === 1 ? "item" : "items"
+      } or remote-resource ${sanitized.removedCount === 1 ? "reference" : "references"}.`,
+    });
+  }
+
+  // Inspect tokens, not fence-shaped text inside code/HTML examples.
+  for (const lang of parsedFenceLanguages(md, tokens)) {
+    if (!isSupportedLanguage(lang)) {
+      warnings.push({
+        kind: "lang",
+        message: `Code language "${lang}" is not bundled; rendered as plain text.`,
+      });
+    }
+  }
+
+  // KaTeX errors: detect the class `tagKatexErrors` just guaranteed, never a colour
+  // literal — the old hex string-match broke silently on an errorColor change and
+  // false-positived on any user HTML that happened to contain the same hex.
+  if (math.count > 0) {
+    warnings.push({
+      kind: "math",
+      message:
+        math.count === 1
+          ? "One math expression could not be parsed and is shown in red."
+          : `${math.count} math expressions could not be parsed and are shown in red.`,
+    });
+  }
+
+  return { html: math.html, warnings };
+}

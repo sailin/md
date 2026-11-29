@@ -1,0 +1,567 @@
+/* =============================================================================
+ * editor.css — the split workspace: the Markdown source pane, the draggable
+ * divider, and the three view modes (Markdown / Split / Preview).
+ *
+ * SCREEN-ONLY chrome. Like app.css and preview.css this is imported by main.ts
+ * and is NOT part of the paged stylesheet handed to Paged.js. The @media print
+ * block at the bottom removes the whole editing surface, so the primary
+ * (window.print) export sees exactly the same page sheets it always did.
+ *
+ * The overlay technique in .editor-scroll is load-bearing: #editor-highlight
+ * (a non-interactive syntax backdrop) and #editor-input (a transparent-glyph
+ * textarea) are stacked in the same box and MUST keep identical font, size,
+ * line-height, padding, tab-size and wrapping, or the painted colors drift away
+ * from the characters the user is typing. Change one, change both.
+ *
+ * Tokens come from app.css. Ids/classes match dom.ts (IDS / CLASSES / ATTRS).
+ * Chrome ID selectors follow the mounted parent chain: Markdown headings may
+ * legitimately use the same IDs, including in the paginated and printed DOM.
+ * ========================================================================== */
+
+:root {
+  /* Editor metrics — shared by the backdrop and the textarea (see above). */
+  --editor-font: "JetBrains Mono", "SF Mono", "Cascadia Mono", "Consolas",
+    ui-monospace, monospace;
+  --editor-font-size: 13px;
+  --editor-line-height: 1.65;
+  --editor-pad-y: 14px;
+  --editor-pad-x: 16px;
+}
+
+/* -----------------------------------------------------------------------------
+ * #app > #workspace — row 2 of the #app grid. Three columns in split mode; a single
+ * column in the two solo modes. `--split-ratio` (dom.ts SPLIT_RATIO_VAR) is
+ * written by App from settings.splitRatio and live-updated during a drag.
+ * -------------------------------------------------------------------------- */
+#app > #workspace {
+  /* Positioned so the parked-but-measurable #canvas below can anchor to it. */
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+  min-height: 0;
+  overflow: hidden;
+}
+
+#app > #workspace[data-view-mode="split"] {
+  grid-template-columns:
+    minmax(0, calc(var(--split-ratio, 0.42) * 100%))
+    auto
+    minmax(0, 1fr);
+}
+
+/* Solo modes: the hidden panes are removed from the grid, never unmounted, so
+   switching modes costs no re-render and never loses editor state or scroll. */
+#app > #workspace[data-view-mode="editor"] > #split-handle {
+  display: none;
+}
+
+/* #canvas is the one pane that must NOT be display:none when hidden. Typing in
+   Markdown mode still runs the full pipeline, and Paged.js places breaks by
+   measuring real element heights — under a `display: none` ancestor every box
+   measures zero, so the run would paginate wrongly (or emptily) and that wrong
+   layout is what Preview would then show. So the canvas is *parked* instead:
+   lifted out of the grid onto the workspace's own box, at full size and fully
+   laid out, with `visibility: hidden` making it invisible and inert. Layout and
+   getBoundingClientRect keep working; only the paint is suppressed. */
+#app > #workspace[data-view-mode="editor"] > #canvas {
+  position: absolute;
+  inset: 0;
+  visibility: hidden;
+  pointer-events: none;
+}
+
+/* Fatal feedback must remain actionable without revealing the parked preview. */
+#app > #workspace[data-view-mode="editor"] > #canvas > #error-card:not([hidden]) {
+  visibility: visible;
+  pointer-events: auto;
+}
+
+#app > #workspace[data-view-mode="preview"] > #editor-pane,
+#app > #workspace[data-view-mode="preview"] > #split-handle {
+  display: none;
+}
+
+/* -----------------------------------------------------------------------------
+ * #editor-pane — the Markdown source column: a compact header over the
+ * scrolling text surface.
+ * -------------------------------------------------------------------------- */
+:is(#app > #workspace, #reader-edit) > #editor-pane {
+  container: source-editor / inline-size;
+  display: grid;
+  grid-template-rows: auto auto auto minmax(0, 1fr);
+  min-width: 0;
+  min-height: 0;
+  background: var(--bg-surface);
+  border-right: 1px solid var(--border);
+}
+
+.editor-head {
+  grid-row: 1;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--gap);
+  height: var(--ctl-h);
+  padding: 0 var(--editor-pad-x);
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-toolbar);
+  color: var(--fg-muted);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+  overflow: hidden;
+  user-select: none;
+}
+
+.editor-head .editor-name {
+  color: var(--fg-strong);
+  text-overflow: ellipsis;
+  overflow: hidden;
+  margin-right: auto;
+  min-width: 0;
+}
+
+.editor-head .editor-stat {
+  color: var(--fg-faint);
+  font-variant-numeric: tabular-nums;
+  flex: 0 0 auto;
+}
+
+/* Search is an optional row, not a second scroll surface. Explicit row numbers
+   preserve the source's remaining-height track when the panel is hidden. */
+:is(#app > #workspace, #reader-edit) > #editor-pane > #editor-search {
+  grid-row: 2;
+  display: grid;
+  gap: 6px;
+  padding: 8px var(--editor-pad-x);
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-toolbar);
+  min-width: 0;
+}
+
+:is(#app > #workspace, #reader-edit) > #editor-pane > #editor-search[hidden],
+:is(#app > #workspace, #reader-edit) > #editor-pane > #editor-search #editor-replace-row[hidden],
+:is(#app > #workspace, #reader-edit) > #editor-pane > #editor-formatting[hidden] {
+  display: none;
+}
+
+.editor-search-row,
+.editor-search-footer {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.editor-search-row { flex-wrap: wrap; }
+
+.editor-search-field {
+  flex: 1 1 130px;
+  min-width: 0;
+  width: 100%;
+  height: 32px;
+  padding: 4px 8px;
+  color: var(--fg-strong);
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  font: inherit;
+  font-size: 12px;
+}
+
+.editor-command {
+  flex: 0 0 auto;
+  min-width: 30px;
+  min-height: 30px;
+  padding: 3px 7px;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--fg-muted);
+  font: inherit;
+  font-size: 12px;
+  line-height: 1.2;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.editor-command:hover:not(:disabled),
+.editor-command[aria-pressed="true"] {
+  color: var(--fg-strong);
+  background: var(--bg-surface);
+  border-color: var(--border);
+}
+
+.editor-command:focus-visible,
+.editor-search-field:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.editor-command:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.editor-search-footer {
+  justify-content: space-between;
+}
+
+.editor-search-status {
+  color: var(--fg-muted);
+  font-size: 11px;
+  line-height: 1.35;
+  min-width: 0;
+}
+
+.editor-search-footer .editor-command {
+  min-height: 26px;
+  padding-block: 2px;
+}
+
+/* Formatting stays collapsed until requested. Its own bounded row can scroll in
+   a short window without taking the remaining source track away. */
+:is(#app > #workspace, #reader-edit) > #editor-pane > #editor-formatting {
+  grid-row: 3;
+  display: flex;
+  flex-wrap: wrap;
+  align-content: start;
+  gap: 4px;
+  min-width: 0;
+  max-height: min(136px, 28vh);
+  overflow: auto;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-toolbar);
+}
+
+.editor-format-status {
+  flex: 1 0 100%;
+  color: var(--fg-muted);
+  font-size: 11px;
+  line-height: 1.35;
+}
+
+.editor-format-status:empty { display: none; }
+
+@container source-editor (max-width: 360px) {
+  .editor-head .editor-stat { display: none; }
+  :is(#app > #workspace, #reader-edit) > #editor-pane > #editor-search { padding-inline: 8px; }
+  .editor-search-field { flex-basis: 100%; }
+}
+
+/* -----------------------------------------------------------------------------
+ * .editor-scroll — the stacking context holding the two glued layers.
+ * -------------------------------------------------------------------------- */
+.editor-scroll {
+  grid-row: 4;
+  position: relative;
+  min-height: 0;
+  overflow: hidden;
+}
+
+/* Only the active Find match is painted. This layer never owns text, selection,
+   focus, or pointer input; it remains visible while the query field has focus. */
+:is(#app > #workspace, #reader-edit) > #editor-pane > .editor-scroll > #editor-match-cue {
+  position: absolute;
+  z-index: 2;
+  overflow: hidden;
+  pointer-events: none;
+  user-select: none;
+}
+
+:is(#app > #workspace, #reader-edit) > #editor-pane > .editor-scroll > #editor-match-cue[hidden] { display: none; }
+
+.editor-match-rect {
+  position: absolute;
+  border-radius: 2px;
+  background: color-mix(in srgb, var(--accent) 24%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 80%, transparent);
+}
+
+/* The shared box metrics. Both layers get exactly these values. */
+:is(#app > #workspace, #reader-edit) > #editor-pane > .editor-scroll > #editor-highlight,
+:is(#app > #workspace, #reader-edit) > #editor-pane > .editor-scroll > #editor-input {
+  position: absolute;
+  inset: 0;
+  margin: 0;
+  padding: var(--editor-pad-y) var(--editor-pad-x);
+  border: 0;
+  font-family: var(--editor-font);
+  font-size: var(--editor-font-size);
+  line-height: var(--editor-line-height);
+  font-variant-ligatures: none;
+  letter-spacing: normal;
+  tab-size: 2;
+  -moz-tab-size: 2;
+  white-space: pre-wrap;
+  word-break: normal;
+  overflow-wrap: break-word;
+  /* Both layers reserve the same scrollbar gutter, always. Where scrollbars take
+     layout width (Windows/Linux classic scrollbars), a source long enough to
+     overflow would otherwise narrow only the `overflow: auto` textarea's content
+     box, so the two layers would soft-wrap at different characters and the
+     colors would drift sideways from the caret. `stable` reserves the gutter on
+     both from the start, so the wrap width never changes and never differs. */
+  scrollbar-gutter: stable;
+}
+
+/* The painted backdrop. Never interactive; scrolled programmatically from the
+   textarea's scroll event so the two layers cannot drift apart. */
+:is(#app > #workspace, #reader-edit) > #editor-pane > .editor-scroll > #editor-highlight {
+  z-index: 0;
+  overflow: hidden;
+  pointer-events: none;
+  background: transparent;
+  color: var(--fg);
+  user-select: none;
+}
+
+.editor-highlight-code {
+  display: block;
+  font: inherit;
+  background: none;
+  border: 0;
+  padding: 0;
+}
+
+.editor-line {
+  display: inline;
+}
+
+/* A textarea includes the empty final line after a trailing newline. A plain pre
+   drops that line unless a glyph occupies it; a zero-width generated sentinel
+   keeps both scroll ranges identical without adding to source textContent. */
+.editor-highlight-code::after {
+  content: "\200b";
+}
+
+/* The real input. Glyphs are transparent so the backdrop shows through; the
+   caret and the selection band stay visible. */
+:is(#app > #workspace, #reader-edit) > #editor-pane > .editor-scroll > #editor-input {
+  z-index: 1;
+  overflow: auto;
+  resize: none;
+  background: transparent;
+  color: transparent;
+  caret-color: var(--accent);
+  -webkit-text-fill-color: transparent;
+}
+
+:is(#app > #workspace, #reader-edit) > #editor-pane > .editor-scroll > #editor-input::selection {
+  background: color-mix(in srgb, var(--accent) 32%, transparent);
+}
+
+:is(#app > #workspace, #reader-edit) > #editor-pane > .editor-scroll > #editor-input::placeholder {
+  color: var(--fg-faint);
+  -webkit-text-fill-color: var(--fg-faint);
+  opacity: 1;
+}
+
+:is(#app > #workspace, #reader-edit) > #editor-pane > .editor-scroll > #editor-input:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+
+/* Highlighting off (empty document, an oversized document past
+   Editor.HIGHLIGHT_MAX_CHARS, or a tokenizer failure): hide the empty backdrop
+   and let the textarea paint its own plain text. The metrics are unchanged, so
+   the switch is invisible apart from the colors. */
+:is(#app > #workspace, #reader-edit) > #editor-pane[data-highlight="off"] > .editor-scroll > #editor-highlight {
+  visibility: hidden;
+}
+
+:is(#app > #workspace, #reader-edit) > #editor-pane[data-highlight="off"] > .editor-scroll > #editor-input {
+  color: var(--fg);
+  -webkit-text-fill-color: var(--fg);
+}
+
+/* Forced-color engines discard translucent fills and shadows. Use native
+   system text and a real outline so source, caret and Find remain perceivable
+   independently of the decorative syntax layer. This is screen chrome only. */
+@media screen and (forced-colors: active) {
+  :is(#app > #workspace, #reader-edit) > #editor-pane > .editor-scroll > #editor-highlight { visibility: hidden; }
+
+  :is(#app > #workspace, #reader-edit) > #editor-pane > .editor-scroll > #editor-input,
+  :is(#app > #workspace, #reader-edit) > #editor-pane[data-highlight="off"] > .editor-scroll > #editor-input {
+    color: CanvasText;
+    -webkit-text-fill-color: CanvasText;
+    caret-color: CanvasText;
+    background: Canvas;
+  }
+
+  :is(#app > #workspace, #reader-edit) > #editor-pane > .editor-scroll > #editor-input::selection {
+    color: HighlightText;
+    -webkit-text-fill-color: HighlightText;
+    background: Highlight;
+  }
+
+  .editor-match-rect {
+    background: transparent;
+    box-shadow: none;
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+}
+
+/* Dark chrome: swap each token's inline light color for its --shiki-dark
+   counterpart. This is the ONLY surviving dark-side swap in the app, and the
+   scope is the point (UX-3). The editor is chrome, so it follows the chosen app
+   theme. Rendered code blocks are paper: they keep the light side in every theme
+   so the preview stays WYSIWYG with the always-dark-on-white PDF — see the
+   header of shiki.css, which no longer swaps anything.
+
+   The selector must stay pinned to #editor-highlight. A rule that reached
+   `.shiki` too would put dark code back on the white sheets and could leak into
+   the raster Download-PDF path, which rasterizes the live screen DOM.
+
+   `!important` is required, not stylistic: Editor.ts writes the light color as an
+   inline style (Shiki's `defaultColor: "light"`), and an inline declaration beats
+   any selector without it. Without this the pane would paint light-theme token
+   colors onto a dark surface. */
+:root[data-app-theme="dark"] :is(#app > #workspace, #reader-edit) > #editor-pane > .editor-scroll > #editor-highlight span {
+  color: var(--shiki-dark, inherit) !important;
+}
+
+:root[data-app-theme="dark"] :is(#app > #workspace, #reader-edit) > #editor-pane {
+  background: var(--bg-sunken);
+}
+
+/* -----------------------------------------------------------------------------
+ * #split-handle — the draggable divider. A real role="separator" with keyboard
+ * resizing (Splitter.ts), so the split is operable without a pointer.
+ * -------------------------------------------------------------------------- */
+:is(#app > #workspace, .reader-split) > #split-handle {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 10px;
+  background: var(--bg-app);
+  border-right: 1px solid var(--border);
+  cursor: col-resize;
+  touch-action: none;
+  user-select: none;
+}
+
+:is(#app > #workspace, .reader-split) > #split-handle > .split-handle-grip {
+  width: 2px;
+  height: 30px;
+  border-radius: 1px;
+  background: var(--border-strong);
+  transition: background-color 120ms ease;
+}
+
+:is(#app > #workspace, .reader-split) > #split-handle:hover > .split-handle-grip,
+:is(#app > #workspace, .reader-split) > #split-handle.is-dragging > .split-handle-grip,
+:is(#app > #workspace, .reader-split) > #split-handle:focus-visible > .split-handle-grip {
+  background: var(--accent);
+}
+
+:is(#app > #workspace, .reader-split) > #split-handle:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+
+/* While dragging, suppress selection and keep the resize cursor everywhere so
+   the gesture cannot select the textarea's contents mid-drag. */
+body.is-splitting {
+  cursor: col-resize;
+  user-select: none;
+}
+
+body.is-splitting :is(#app > #workspace, #reader-edit) > #editor-pane > .editor-scroll > #editor-input {
+  pointer-events: none;
+}
+
+/* -----------------------------------------------------------------------------
+ * Narrow viewports: a side-by-side split is unusable below roughly a tablet, so
+ * split mode stacks the source above the preview and the divider steps aside
+ * (dragging a row divider is not wired — the view-mode buttons remain the way
+ * to give either surface the full window).
+ * -------------------------------------------------------------------------- */
+@media (max-width: 720px) {
+  #app > #workspace[data-view-mode="split"] {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: minmax(0, 2fr) minmax(0, 3fr);
+  }
+
+  #app > #workspace[data-view-mode="split"] > #split-handle {
+    display: none;
+  }
+
+  :is(#app > #workspace, #reader-edit) > #editor-pane {
+    border-right: 0;
+    border-bottom: 1px solid var(--border);
+  }
+}
+
+/* A short window cannot fit command chrome above a fractional Split source pane.
+   While Find or Format is open, use the available workspace without changing the
+   selected view or split setting. The preview stays measurable, as in Markdown
+   mode; closing the panels restores the prior split immediately. */
+@media screen and (max-height: 600px) {
+  :is(#app > #workspace, #reader-edit) > #editor-pane:has(> :is(#editor-search, #editor-formatting):not([hidden])) {
+    --editor-pad-y: 8px;
+  }
+
+  :is(#app > #workspace, #reader-edit) > #editor-pane:has(> :is(#editor-search, #editor-formatting):not([hidden])) > .editor-head {
+    display: none;
+  }
+
+  :is(#app > #workspace, #reader-edit) > #editor-pane > #editor-search {
+    gap: 2px;
+    padding-block: 2px;
+  }
+
+  :is(#app > #workspace, #reader-edit) > #editor-pane > #editor-formatting { padding-block: 2px; }
+
+  #app > #workspace[data-view-mode="split"]:has(> #editor-pane > :is(#editor-search, #editor-formatting):not([hidden])) {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr);
+  }
+
+  #app > #workspace[data-view-mode="split"]:has(> #editor-pane > :is(#editor-search, #editor-formatting):not([hidden])) > #split-handle {
+    display: none;
+  }
+
+  #app > #workspace[data-view-mode="split"]:has(> #editor-pane > :is(#editor-search, #editor-formatting):not([hidden])) > #canvas {
+    position: absolute;
+    inset: 0;
+    visibility: hidden;
+    pointer-events: none;
+  }
+
+  #app > #workspace[data-view-mode="split"]:has(> #editor-pane > :is(#editor-search, #editor-formatting):not([hidden])) > #canvas > #error-card:not([hidden]) {
+    visibility: visible;
+    pointer-events: auto;
+  }
+}
+
+/* -----------------------------------------------------------------------------
+ * Print: the editing surface must never reach paper. The primary export is
+ * window.print() over this same live document, so this block is what keeps the
+ * exported PDF identical to the preview-only output.
+ * -------------------------------------------------------------------------- */
+@media print {
+  #app > #workspace {
+    display: block !important;
+    overflow: visible !important;
+  }
+
+  :is(#app > #workspace, #reader-edit) > #editor-pane,
+  :is(#app > #workspace, .reader-split) > #split-handle {
+    display: none !important;
+  }
+
+  /* The toolbar's Print action is available in every view mode, so an export can
+     be fired while the canvas is parked (the editor-mode rule above). Restoring
+     it here is what stops Print from Markdown mode emitting a blank PDF —
+     un-park it explicitly rather than relying on the parking rule not matching. */
+  #app > #workspace > #canvas {
+    position: static !important;
+    visibility: visible !important;
+    pointer-events: auto !important;
+  }
+}
